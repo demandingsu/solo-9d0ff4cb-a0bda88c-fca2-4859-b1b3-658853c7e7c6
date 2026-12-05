@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>微缩铁路展 · 通行牌调度台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 48 48" width="40" height="40">
+        <rect x="6" y="10" width="36" height="24" rx="5" fill="#1d4ed8"/>
+        <rect x="11" y="15" width="9" height="8" rx="1.5" fill="#bfdbfe"/>
+        <rect x="22" y="15" width="9" height="8" rx="1.5" fill="#bfdbfe"/>
+        <rect x="33" y="15" width="5" height="8" rx="1.5" fill="#bfdbfe"/>
+        <circle cx="16" cy="36" r="4.5" fill="#0f172a"/>
+        <circle cx="32" cy="36" r="4.5" fill="#0f172a"/>
+        <circle cx="16" cy="36" r="1.8" fill="#cbd5e1"/>
+        <circle cx="32" cy="36" r="1.8" fill="#cbd5e1"/>
+      </svg>
+    </div>
+    <div>
+      <h1>微缩铁路展 · 通行牌调度台</h1>
+      <p class="subtitle">西端两股停车轨 · 西单线 · 中间两股会让轨 · 东单线 · 东端两股停车轨　|　Flask + SQLite</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span class="clock" id="clock">--:--:--</span>
+    <span class="live-dot" title="页面每 3 秒自动核对局面"></span>
+    <button class="btn btn-ghost" id="btnRefresh" type="button">刷新局面</button>
+    <button class="btn btn-danger-ghost" id="btnReset" type="button">重置演示局面</button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="card board-card">
+    <div class="card-head">
+      <h2>线路占用图</h2>
+      <div class="legend" aria-label="图例">
+        <span><i class="swatch sw-free"></i>空闲</span>
+        <span><i class="swatch sw-train"></i>列车在位</span>
+        <span><i class="swatch sw-token"></i>在途牌锁定</span>
+      </div>
+    </div>
+    <div class="board-wrap">
+      <svg id="board" viewBox="0 0 1000 380" role="img" aria-label="微缩铁路线路与轨道占用示意图"></svg>
+    </div>
+    <div id="alertBox" class="alert-box" role="alert" hidden></div>
+    <p class="board-note">
+      每张通行牌发牌后即锁定<b>起点、所经全部轨道与停靠位</b>；凭当前牌确认整车到达后才腾出起点与沿途，
+      停靠股成为下一程起点。点击下方牌簿中的牌可在图上高亮其径路。
+    </p>
+  </section>
+
+  <aside class="side">
+    <section class="card issue-card">
+      <div class="card-head"><h2>领牌：选列车与终点</h2></div>
+      <form id="issueForm" autocomplete="off">
+        <label class="field">
+          <span>展台列车</span>
+          <select id="trainSelect" required></select>
+        </label>
+        <label class="field">
+          <span>终点股道（直达 / 会让站换领）</span>
+          <select id="destSelect" required></select>
+        </label>
+        <div id="routePreview" class="route-preview"></div>
+        <div id="formMsg" class="form-msg" aria-live="polite"></div>
+        <button class="btn btn-primary btn-block" id="issueBtn" type="submit">领取通行牌</button>
+      </form>
+      <div id="plateResult" class="plate-result"></div>
+    </section>
+
+    <section class="card demo-card">
+      <div class="card-head"><h2>网页演示</h2></div>
+      <p class="hint">按钮逐拍调用真实领牌 / 到达接口，可在占用图上观察对开、争用等待与旧回执核对。</p>
+      <div class="demo-buttons">
+        <button class="btn btn-demo" data-demo="opposing" type="button">▶ 一键演示对开（会让换领）</button>
+        <button class="btn btn-demo" data-demo="contention" type="button">⚠ 演示单线争用与等待</button>
+        <button class="btn btn-demo" data-demo="receipt" type="button">↺ 演示旧回执重交</button>
+      </div>
+      <div id="demoLog" class="demo-log" aria-live="polite"></div>
+    </section>
+
+    <section class="card receipt-card">
+      <div class="card-head"><h2>重交旧回执</h2></div>
+      <form id="receiptForm" class="receipt-form" autocomplete="off">
+        <input id="receiptKey" type="text" placeholder="回执号 RC-… 或牌号 TP-…" required>
+        <button class="btn" type="submit">重交核对</button>
+      </form>
+      <div id="receiptResult" class="receipt-result" aria-live="polite"></div>
+    </section>
+  </aside>
+
+  <section class="card token-card">
+    <div class="card-head">
+      <h2>通行牌簿</h2>
+      <span class="count" id="tokenCount"></span>
+    </div>
+    <div id="tokenList" class="token-list"></div>
+  </section>
+
+  <section class="card event-card">
+    <div class="card-head"><h2>操作记录（SQLite 事件流）</h2></div>
+    <div id="eventList" class="event-list"></div>
+  </section>
+</main>
+
+<footer class="footer">
+  <span>微缩铁路展通行牌系统 · Flask + SQLite + Docker Compose</span>
+  <span>数据保存在 SQLite（容器内 /data/railway.db）· 同一列车仅一张在途牌 · 冲突即提示等待</span>
+</footer>
+
+<div id="toast" class="toast" hidden></div>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

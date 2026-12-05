@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>通行牌 {{ token_no }} · 微缩铁路展</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <style>
+    body { background:#e8edf5; }
+    .plate-page { max-width: 760px; margin: 28px auto; padding: 0 16px; }
+    .plate-sheet {
+      background: #fffdf5; border: 3px double #b45309; border-radius: 14px;
+      padding: 28px 34px; box-shadow: 0 18px 40px rgba(15,23,42,.18); position: relative;
+    }
+    .plate-sheet .plate-watermark {
+      position:absolute; right:18px; top:18px; font-size:12px; letter-spacing:2px; color:#b45309;
+      border:1px solid #b45309; border-radius:6px; padding:3px 8px;
+    }
+    .plate-page h1 { font-size: 22px; margin: 0 0 4px; color:#7c2d12; }
+    .plate-page .plate-sub { color:#92400e; margin:0 0 18px; font-size:13px; }
+    .plate-no { font-size: 40px; font-weight: 800; letter-spacing: 2px; color:#1e3a8a;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .plate-receipt { font-size: 13px; color:#475569; margin-top:4px; }
+    .plate-grid { display:grid; grid-template-columns: 1fr 1fr; gap:14px 26px; margin:22px 0; }
+    .plate-cell .k { font-size:12px; color:#64748b; }
+    .plate-cell .v { font-size:16px; font-weight:700; color:#0f172a; margin-top:2px; }
+    .plate-route-box { background:#fef3c7; border:1px solid #f59e0b; border-radius:10px; padding:14px 16px; }
+    .plate-route-box .k { font-size:12px; color:#92400e; margin-bottom:6px; }
+    .plate-route { font-size:17px; font-weight:700; color:#78350f; line-height:1.7; }
+    .plate-stop { margin-top:12px; font-size:18px; font-weight:800; color:#b91c1c; }
+    .plate-status { display:inline-block; padding:4px 14px; border-radius:999px; font-size:14px; font-weight:700; }
+    .plate-status.active { background:#dcfce7; color:#166534; border:1px solid #22c55e; }
+    .plate-status.arrived { background:#e0e7ff; color:#3730a3; border:1px solid #818cf8; }
+    .plate-foot { margin-top:20px; font-size:12px; color:#64748b; line-height:1.8; border-top:1px dashed #cbd5e1; padding-top:14px; }
+    .plate-actions { margin-top:18px; display:flex; gap:10px; }
+    .missing { text-align:center; padding:60px 20px; color:#991b1b; }
+    @media print {
+      body { background:#fff; }
+      .plate-actions, .no-print { display:none !important; }
+      .plate-page { margin:0; max-width:none; padding:0; }
+      .plate-sheet { box-shadow:none; border-radius:0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="plate-page">
+    {% if token is none %}
+      <div class="card missing">
+        <h1>未找到通行牌 {{ token_no }}</h1>
+        <p>该牌号不存在或已随演示重置清除。</p>
+        <p><a class="btn btn-primary" href="/">返回调度台</a></p>
+      </div>
+    {% else %}
+    <div class="plate-sheet">
+      <span class="plate-watermark">微缩铁路展 · 通行牌</span>
+      <h1>微缩铁路展 · 列车通行牌</h1>
+      <p class="plate-sub">展台人员凭牌行车；到达后凭当前牌确认整车到达，旧回执重交不改变车位与占用。</p>
+
+      <div class="plate-no">{{ token.token_no }}</div>
+      <div class="plate-receipt">到达回执号：{{ token.receipt_no }}</div>
+
+      <div class="plate-grid">
+        <div class="plate-cell">
+          <div class="k">列车</div>
+          <div class="v">{{ token.train_code }} · {{ token.train_name }}</div>
+        </div>
+        <div class="plate-cell">
+          <div class="k">程别</div>
+          <div class="v">{{ token.mode_label }}</div>
+        </div>
+        <div class="plate-cell">
+          <div class="k">发牌时间</div>
+          <div class="v">{{ token.issued_at }}</div>
+        </div>
+        <div class="plate-cell">
+          <div class="k">牌状态</div>
+          <div class="v">
+            <span class="plate-status {{ token.status }}">{{ token.status_label }}</span>
+            {% if token.arrived_at %}<div style="font-size:12px;color:#64748b;margin-top:6px;">到达确认：{{ token.arrived_at }}</div>{% endif %}
+          </div>
+        </div>
+      </div>
+
+      <div class="plate-route-box">
+        <div class="k">这程走哪条轨（按顺序，发牌后全部锁定留存）</div>
+        <div class="plate-route">
+          {% for name in token.route_names %}{{ name }}{% if not loop.last %}　→　{% endif %}{% endfor %}
+        </div>
+        <div class="plate-stop">停靠股：{{ token.destination_name }}（{{ token.destination_code }}）</div>
+      </div>
+
+      <div class="plate-foot">
+        说明：同一列车同一时间只允许一张在途牌；径路中起点、所经单线/会让轨与停靠位在发牌后即被占用核对锁定。
+        凭本牌确认整车到达后，起点与沿途轨道腾出，{{ token.destination_name }} 成为该列车下一程起点；
+        如在会让站换领，请以当前车位（会让股）重新选终点领牌。
+      </div>
+
+      <div class="plate-actions no-print">
+        <button class="btn btn-primary" type="button" onclick="window.print()">打印 / 另存 PDF</button>
+        <a class="btn" href="/">返回调度台</a>
+      </div>
+    </div>
+    {% endif %}
+  </div>
+</body>
+</html>

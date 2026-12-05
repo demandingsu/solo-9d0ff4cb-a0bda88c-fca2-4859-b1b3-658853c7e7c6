@@ -1,0 +1,16 @@
+services:
+  railway-token:
+    build: .
+    image: miniature-railway-token:latest
+    container_name: miniature-railway-token
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库文件放在命名卷中，容器重建后车位与牌簿仍在
+      RAILWAY_DB: /data/railway.db
+    volumes:
+      - railway-data:/data
+    restart: unless-stopped
+
+volumes:
+  railway-data:
