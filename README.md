@@ -26,7 +26,12 @@
 | SQLite 保存车位和通行牌 | `app/db.py` 四张表 + WAL | ✅ |
 | Docker Compose 启动 | `Dockerfile`、`docker-compose.yml`（命名卷持久化 `/data/railway.db`） | ✅（配置已验证，构建见第 8 节说明） |
 | 网页能演示对开 | 页面三个一键剧本；其中“一键演示对开”逐拍调用真实 API 并在占用图上动画呈现 | ✅（jsdom 无头点击验证） |
-| 自测争用单线和旧回执 | `tests/` 20 个用例 + `scripts/http_smoke.py` 23 项 HTTP 检查 + `scripts/selftest.sh` | ✅ |
+| 自测争用单线、旧回执、归档窗口与刷新一致 | `tests/` 28 个用例 + `scripts/http_smoke.py` 38 项 HTTP 检查 + `scripts/selftest.sh` | ✅ |
+| 牌簿完整、在途/归档齐全 | `RailwayService.board`：在途牌全量 + 已到达归档窗口；`app.js` 分「在途牌 / 已到达归档」两组 | ✅ |
+| 已到达只显示最近确认的 100 张，最新确认在前，同一秒按确认先后 | `tokens.arrived_seq` 单调确认序（迁移回填）+ 归档子查询 `ORDER BY arrived_seq DESC LIMIT 100` | ✅ |
+| 刚确认的牌从在途转入归档、只出现一次 | 同一 SQL 快照内 `status` 切换；部分唯一索引 + 归档子查询互斥；`tests/test_board.py::test_03` | ✅ |
+| 刷新时牌簿/车位/轨道占用对得上，读牌簿时仍可领牌与确认到达 | `board()` 显式 `BEGIN` 读事务（WAL 固定快照）；写入仍是独立 `BEGIN IMMEDIATE` 短事务 | ✅ |
+| 回执照常可查 | `/plate/<牌号>` 查库不受归档窗口限制；重交旧回执照旧 | ✅ |
 | 交付前核对改动、写清实现/实测/余项 | 本文件第 7–9 节 + 交付前 `git status` 核对 | ✅ |
 
 ---
@@ -94,6 +99,20 @@ W1/W2 ── SW ──┬─ M1 ─┐
   只追加审计事件并回传归档牌面与当前快照，**不重复腾轨、不移动列车**。
 - 未知牌号/回执号返回 404；对仍在途的牌做“回执重交”只提示其在途，不做状态变更。
 
+**牌簿读模型（调度台刷新）**
+
+- `GET /api/state` 返回 `tokens`（在途牌全量 + 归档窗口）、`tracks`（占用）、`trains`（车位），
+  三者来自**同一条 SQLite 读事务**（`BEGIN` 后 WAL 固定快照），因此一次刷新内：
+  刚确认的牌只会以 `arrived` 出现在归档里一次，且车位已落到停靠股、单线已腾空。
+- 归档窗口 `ARRIVED_WINDOW = 100`：**已到达只展示最近确认的 100 张**，在途牌不受窗口限制。
+- 归档排序按 `tokens.arrived_seq`（每次确认在写事务内取 `MAX+1` 单调递增），
+  **最新确认在前，同一秒也按确认先后**；旧库无此列时由 `init_db` 自动补列并按
+  `arrived_at, id` 回填（见 `app/db.py::_migrate`）。
+- 读牌簿不阻塞写入：读取为普通读事务，领牌/到达确认仍是 `BEGIN IMMEDIATE` 短事务，
+  两端照常领牌与确认到达；`token_counts` 给出 `listed/active/arrived_listed/arrived_limit` 便于前端核对。
+- `/api/state` 的 `tokens` 顺序为“在途在前（按发牌先后倒序），归档随后（按确认先后倒序）”，
+  前端再按 `status` 分成两组渲染。
+
 ---
 
 ## 4. 技术栈与目录
@@ -126,7 +145,7 @@ W1/W2 ── SW ──┬─ M1 ─┐
 │   └── test_concurrency.py     # 4 组真实线程争用（共 37 轮并发）
 ├── scripts/
 │   ├── selftest.sh             # 一键：单测 + 起服务 + HTTP 冒烟
-│   └── http_smoke.py           # 纯标准库 HTTP 冒烟（含线程并发）
+│   └── http_smoke.py           # 纯标准库 HTTP 冒烟（含线程并发、归档窗口 120→100、刷新一致）
 └── README.md
 ```
 
@@ -169,9 +188,9 @@ PYTHON=python3 bash scripts/selftest.sh            # 默认端口 8011
 PYTHON=/path/to/python bash scripts/selftest.sh 8015
 ```
 
-脚本依次执行：`unittest discover -s tests -v`（20 用例）→ 用 `python -m app`
-起真实 HTTP 服务并等待 `/healthz` → 运行 `scripts/http_smoke.py`（23 项检查，
-内含 `Barrier` 同步的双线程并发领牌）。
+脚本依次执行：`unittest discover -s tests -v`（28 用例）→ 用 `python -m app`
+起真实 HTTP 服务并等待 `/healthz` → 运行 `scripts/http_smoke.py`（38 项检查，
+内含 `Barrier` 同步的双线程并发领牌、120 张往返归档窗口与刷新一致性检查）。
 
 ---
 
@@ -206,7 +225,7 @@ PYTHON=/path/to/python bash scripts/selftest.sh 8015
 | `GET` | `/` | 调度台页面 |
 | `GET` | `/plate/<token_no>` | 可打印通行牌页（不存在 404） |
 | `GET` | `/healthz` | 健康检查 |
-| `GET` | `/api/state` | 轨道占用、列车车位、牌簿、事件、每列车可选终点与预览冲突 |
+| `GET` | `/api/state` | 同一快照下的轨道占用、列车车位、牌簿（在途全量 + 最近确认 100 张归档）、`token_counts` 计数、事件、每列车可选终点与预览冲突 |
 | `POST` | `/api/tokens` | 领牌；body `{"train_code":"T01","destination_code":"M1","meeting_code":null}`；成功 201，冲突 409（`blockers`），参数错 400，列车不存在 404 |
 | `POST` | `/api/tokens/<token_no>/arrive` | 凭当前牌确认整车到达；重复调用返回 `changed:false, idempotent:true` |
 | `POST` | `/api/receipts/resubmit` | 重交旧回执；body `{"key":"RC-… 或 TP-…"}`；未知 404 |
@@ -235,7 +254,9 @@ PYTHON=/path/to/python bash scripts/selftest.sh 8015
 - `trains(code PK, name, position FK→tracks)`：列车与当前车位（“车位”持久化）；
 - `tokens(id, token_no UNIQUE, receipt_no UNIQUE, train_code FK, mode, leg_dir, mode_label,
   origin_code, destination_code, meeting_code, route_json, resources_json,
-  status CHECK(active|arrived), seq, issued_at, arrived_at)`：通行牌与回执；
+  status CHECK(active|arrived), seq, issued_at, arrived_at, arrived_seq)`：通行牌与回执；
+  `arrived_seq` 是到达确认的单调序号（同一秒也按确认先后归档；旧库自动补列回填），
+  索引 `ix_tokens_arrived ON tokens(status, arrived_seq)` 支撑归档窗口；
   部分唯一索引 `ux_tokens_active_train ON tokens(train_code) WHERE status='active'`；
 - `events(id, ts, action, token_no, train_code, detail_json)`：发牌/到达/幂等重放/回执重交/重置审计流。
 
@@ -245,86 +266,113 @@ PYTHON=/path/to/python bash scripts/selftest.sh 8015
 
 ---
 
-## 8. 实测结果（2026-12-04，交付环境）
+## 8. 实测结果（2026-12-05，交付环境）
 
-> 本沙箱没有 `docker` CLI（`docker: command not found`），故未在本机实际构建镜像；
-> 下面的运行结果来自与容器相同的依赖版本、相同 gunicorn 启动参数和真实 HTTP 栈。
-> Docker 构建/编排留待带 Docker 的环境执行（见第 9 节余项）。
+> 本沙箱没有 `docker` CLI（`docker: command not found`），也没有可用的容器运行时或
+> Docker socket，故未在本机实际 `docker compose up`；Compose YAML 已用解析器校验，
+> 构建与启动命令用**与容器同版本**的 Flask/gunicorn、相同 gunicorn 参数在真实 HTTP 栈上等价实测。
+> 带 Docker 的环境执行 `docker compose up --build` 即可（见第 9 节余项）。
 
-**环境**：Linux x86_64（Debian 12 系）、Python 3.11.2 虚拟环境、Flask 3.1.3、
-Werkzeug 3.1.9、gunicorn 27.0.1；Node v22.23.4 + jsdom 24 用于无头页面验证。
+**环境**：Linux x86_64（Debian 12）、Python 3.11.2、Flask 3.1.3、Werkzeug 3.1.9、
+gunicorn 27.0.1；SQLite 3.40.1；Node v22.23.4 + jsdom 24 用于无头页面验证。
 
-### 8.1 自动化测试：20/20 通过
+### 8.1 自动化测试：28/28 通过
 
-命令：`/tmp/railvenv/bin/python -m unittest discover -s tests -v`（最终重构后复跑）
+命令：`PYTHONPATH=... python3 -m unittest discover -s tests -v`
 
 ```
-Ran 20 tests in 1.453s
+Ran 28 tests in 2.243s
 OK
 ```
 
-覆盖：
+新增 `tests/test_board.py`（8 例）覆盖本次修复：
 
-- `test_service.py`（12）：种子局面与可选终点；换领段锁存 `[W1,SW,M1]`；同车第二张牌被拒；
-  **争用西单线 SW** 与争用 M1 的冲突清单；停车位/会让股被列车占用；直达自动分配 M1 并在到达后释放；
-  对开八步剧本终态 `{T01:E2, T02:W2, T03:W1}`；争用剧本“拒绝→腾轨→成功”；
-  **旧回执/旧牌号多次重交 + 重复到达确认前后快照完全相等**、未知回执 404、在途牌重交不变；重置；参数校验。
-- `test_api.py`（4）：页面/健康检查/404 牌页；完整 HTTP 发牌→409（同车、SW 争用）→404→
-  到达→幂等再确认→回执重交→打印页→车位落 M1；400/404；重置与三个 `/api/demo/*` 剧本。
-- `test_concurrency.py`（4 组，共 37 轮 `Barrier` 同步线程）：
-  - 同争 M1 ×12 轮：每轮恰 1 成功 1 冲突，冲突清单含 M1，在途牌恰 1 张；
-  - 争用西单线 SW ×12 轮：每轮恰 1 成功 1 冲突，失败者 blockers 含 SW；
-  - 两端分走 SW/SE、分停 M1/M2 ×5 轮：**两张都成功**（对开第一步）；
-  - 同车并发双领 ×8 轮：恰 1 张在途牌（服务检查 + 部分唯一索引）。
+- 归档窗口：预置 120 张同秒到达的牌 → 只列出 100 张，且按 `arrived_seq` 倒序
+  （展示 120..21，最早 20 张不再列出）；
+- 在途牌不受归档窗口限制：归档满 100 张时新发在途牌照常出现在牌簿；
+- 刚确认的牌从在途转入归档、只出现一次，且位于归档首位（窗口满时挤出最老一张）；
+- 同一秒连续确认两张 → 后确认的排在前（`arrived_at` 相同、`arrived_seq` 递增）；
+- 同一帧内牌簿/车位/占用一致：在途时 SW 被牌锁定、车位在起点；确认后 SW 腾空、
+  车位落到 M1、`token_counts.active=0`；
+- **刷新期间确认到达**：读线程持续 `board()` 与 50 次到达确认并发，逐帧校验
+  “在途+起点+单线锁定”或“归档+停靠位+单线腾空”，零撕裂、零重复；
+- **老牌晚到**：先发出的牌最后确认，仍排在归档首位，之后新确认的牌再排到更前；
+- **旧库迁移**：手工构造无 `arrived_seq` 的旧表结构，`init_db` 补列并按
+  `arrived_at,id` 回填，排序正确，迁移后可继续发牌/达到/重置。
+
+既有 20 例（业务规则、HTTP、并发争用）全部保持通过。
 
 ### 8.2 一键自测脚本：全部通过（exit 0）
 
-命令：`PYTHON=/tmp/railvenv/bin/python bash scripts/selftest.sh 8015`
+命令：`PYTHON=/tmp/railpy bash scripts/selftest.sh 8017`（最终复跑）
 （脚本自起 `python -m app` threaded 服务并运行 `scripts/http_smoke.py`）
 
 ```
-Ran 20 tests in 1.453s
+Ran 28 tests in 2.176s
 OK
 healthz OK
 [PASS] 并发争用 M1 返回 201/409（实际 [201, 409]）
 [PASS] 并发失败者的冲突清单点名 M1
 [PASS] 并发后只有一张在途牌
-[PASS] 对开① T01 W1→M1 … 对开⑧ T03 到达 W1（8/8）
-[PASS] 对开结束车位交换正确 {T01:E2,T02:W2,T03:W1}
+[PASS] 对开① … 对开⑧（8/8）
+[PASS] 对开结束车位交换正确
 [PASS] 对开结束无在途牌/锁定资源
 [PASS] 争用场景② T02 W2→M2 因西单线 SW 被拒并给出等待清单
-[PASS] 旧回执重交 RC-20261204-0001 返回 unchanged（×2）
-[PASS] 旧回执重交 TP-20261204-0001 返回 unchanged
+[PASS] 旧回执重交 ×3 返回 unchanged
 [PASS] 旧牌重复到达确认幂等
 [PASS] 重交旧回执/重复确认前后车位与占用快照完全一致
 [PASS] 未知回执号返回 404
 [PASS] 打印牌面页包含牌号与停靠信息
-HTTP SMOKE OK：并发争用、对开、单线等待、旧回执幂等全部通过。
+[PASS] 领牌后在途帧牌簿/车位/占用自洽
+[PASS] 确认到达后帧自洽
+[PASS] 老牌晚到：归档按确认先后（后确认的老牌排前）
+[PASS] 刚确认的牌从在途转入归档且只出现一次
+[PASS] 归档/在途计数与牌簿一致
+[PASS] 同一帧里车位已落到停靠股
+[PASS] 120 张真实往返牌均已到达（归档候选超过窗口）
+[PASS] 归档只显示最近确认的 100 张
+[PASS] 归档窗口计数为 100
+[PASS] 归档按确认先后倒序（最新确认在前）
+[PASS] 往返全部到达后无在途牌
+[PASS] 最早确认的老牌确实已移出牌簿窗口
+[PASS] 窗口外老牌照常可通过牌面页查询
+[PASS] 窗口外老回执照常可重交核对
+[PASS] 归档满窗口时牌簿/车位/占用仍自洽
+HTTP SMOKE OK：并发争用、对开、单线等待、旧回执幂等、归档窗口与刷新一致全部通过。
 ALL SELFTESTS PASSED
 ```
 
-### 8.3 容器等价启动与无头网页验证
+HTTP 冒烟共 38 项检查（原 23 项 + 新增 15 项）。第 7 项通过真实接口让 T02 在
+W2↔M2 往返 120 次（240 张牌全部到达）来填满归档窗口，验证只显示最近 100 张；
+并验证被挤出窗口的最老牌仍可打开牌面页、仍可用旧回执重交核对（回执照常可查）。
 
-- 用 Dockerfile 同款命令实测：
-  `gunicorn -k gthread -w 1 --threads 8 -b 127.0.0.1:8012 wsgi:app`
-  → `/healthz` 200、`/` 200（5160B）、`/static/app.js` 200（23222B）、
-  `/static/style.css` 200（13881B），随后 HTTP 冒烟全部通过。
-  （本地沙箱 HOME 不可写时 gunicorn 控制套接字有一条 `~/.gunicorn` 权限 ERROR，不影响服务；
-  容器内以 root 运行、`/root` 可写，无此问题。）
-- `node --check app/static/app.js` 语法通过；`python -m py_compile` 全部 Python 文件通过。
-- jsdom 24 真实加载 `http://127.0.0.1:8014/`（含外部 CSS/JS），注入 fetch 桥接后驱动页面：
-  初始 3 个列车 SVG 标记、列车下拉 3 项、终点 2 个 optgroup；
-  手工领牌出现牌面卡与 `TP-YYYYMMDD-####` 牌号；点到达后牌变已到达并显示回执；
-  T01 到 M1 后终点正确切换为 W1/W2/E1/E2；
-  点击三个“一键演示”按钮后日志分别出现“对开演示完成 / 争用演示完成（含西单线冲突 ✗ 记录）/
-  旧回执演示完成（快照保持不变）”，回执车位表渲染，SVG 出现“甲 在位”于 E2 ——
-  **13 项 UI 断言全部 PASS（ALL UI CHECKS PASSED）**。
+### 8.3 并发实测（gunicorn 16 线程，真实 HTTP）
 
----
+- 用 Dockerfile 同款命令启动：
+  `gunicorn -k gthread -w 1 --threads 16 --timeout 60 -b 127.0.0.1:8014 wsgi:app`
+  → `/healthz` 200、`/` 200、`/static/app.js` 200。
+- **刷新期间确认到达**：一个线程连续 40 次 `POST /api/tokens/<牌号>/arrive`，
+  另一线程同时读 40 帧 `/api/state`：**0 帧撕裂、0 次重复**，帧集同时覆盖
+  `active` 与 `arrived` 两种状态，每帧内牌簿/车位/占用均自洽。
+  （本地沙箱 HOME 不可写时 gunicorn 控制套接字有一条 `~/.gunicorn` 权限 ERROR，
+  不影响服务；容器内以 root 运行无此问题。）
+- `node --check app/static/app.js` 语法通过。
+
+### 8.4 无头网页验证（jsdom 24，18 项断言全部 PASS）
+
+真实加载 `http://127.0.0.1:8014/`（含外部 CSS/JS），注入 fetch 桥接驱动页面：
+
+- 牌簿渲染出「在途牌 / 已到达归档」两个分组，计数显示 `归档 0/100`；
+- 领牌后「在途牌」分组出现 1 张并带“凭此牌确认整车到达”按钮；
+- 点击到达后：在途 0、归档 1、牌只出现一次、标记“已到达”、计数 `归档 1/100`，
+  同帧内 T01 车位 M1、占用图 M1 显示列车在位、西单线腾空；
+- **老牌晚到**：页面归档顺序中后确认的老牌排在最前；
+- 一键演示对开跑完：日志出现“对开演示完成”，T01→E2、T03→W1，4 张到达牌全在归档分组。
 
 ## 9. 余项与已知限制
 
-1. **Docker 实机构建未在本沙箱执行**：环境无 `docker`/`docker compose` CLI。
+1. **Docker 实机构建未在本沙箱执行**：环境无 `docker`/`docker compose` CLI，也没有
+   容器运行时或 Docker socket；Compose 文件已用 YAML 解析器校验。
    `Dockerfile`/`docker-compose.yml` 按标准 Compose v2 编写，启动命令已用同版本 gunicorn/Flask
    等价实测；交付环境执行 `docker compose up --build` 即可，首次构建需联网拉取
    `python:3.12-slim` 与 PyPI 依赖。若离线展场需要，可提前 `docker compose build` 或导出镜像。
@@ -341,7 +389,11 @@ ALL SELFTESTS PASSED
 7. **部署形态建议**：演示用单 gunicorn worker + 多线程即可；SQLite + WAL + `BEGIN IMMEDIATE`
    在多进程下也能保证核对正确（并发测试为多线程同库），但高频多写入者场景建议换 PostgreSQL，
    或保持单 worker。
-8. 时间戳为服务器本地时间字符串（容器默认 UTC，界面直接显示存储值）；如需北京时间可设
+8. **归档窗口是读模型限制而非删除**：超过 100 张的已到达牌仍在 `tokens` 表与
+   `/plate/<牌号>` 打印页中可查（回执照常可查），只是不在调度台牌簿列出；
+   需要翻更早的归档可直接按牌号/回执号访问或查库。同一秒到达且**迁移来的旧数据**
+   没有原始确认顺序，按牌 id 近似还原（迁移之后的新确认均为精确序号）。
+9. 时间戳为服务器本地时间字符串（容器默认 UTC，界面直接显示存储值）；如需北京时间可设
    `TZ=Asia/Shanghai`（slim 镜像需含 tzdata 或在 compose 加环境变量并挂载时区文件）。
 
 ---
@@ -350,10 +402,12 @@ ALL SELFTESTS PASSED
 
 - 全部改动位于 `/workspace`（新增应用、测试、脚本、容器与文档）；`__pycache__/`、
   本地 `data/*.db` 等均由 `.gitignore` 排除，自测数据库全部位于 `/tmp`。
-- 已完成的核对：`python -m unittest` 20/20、`scripts/selftest.sh` exit 0（23 项 HTTP 检查）、
-  gunicorn 等价启动冒烟、jsdom 13 项 UI 断言、JS/Python 语法检查。
-- 关键自测题两项均有自动化证据：**争用单线**（`test_single_line_sw_race_exactly_one_wins`
+- 已完成的核对：`python -m unittest` 28/28、`scripts/selftest.sh` exit 0（38 项 HTTP 检查）、
+  gunicorn 16 线程等价启动冒烟、并发刷新/确认一致性实测、jsdom 18 项 UI 断言、JS/Python 语法检查。
+- 关键自测题均有自动化证据：**争用单线**（`test_single_line_sw_race_exactly_one_wins`
   12 轮线程争用 + HTTP 冒烟“T02 W2→M2 因西单线 SW 被拒”+ 网页争用剧本）；
-  **旧回执**（`test_09` 快照相等断言 + HTTP 冒烟三次重交/重复确认 + 网页旧回执剧本）。
+  **旧回执**（`test_09` 快照相等断言 + HTTP 冒烟三次重交/重复确认 + 网页旧回执剧本）；
+  **老牌晚到**（`test_07` + HTTP 冒烟“归档按确认先后”+ jsdom 页面归档顺序）；
+  **刷新期间确认到达**（`test_06` 并发逐帧断言 + gunicorn 16 线程 40 帧实测）。
 - 按仓库约定，未在用户明确要求前创建 git commit；如需提交，建议信息：
   `feat: 微缩铁路展通行牌 Flask+SQLite+Compose 系统及自测`。

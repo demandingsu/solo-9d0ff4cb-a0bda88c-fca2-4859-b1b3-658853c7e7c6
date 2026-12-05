@@ -52,6 +52,9 @@ MODE_LABELS = {
     "EW": "东端 → 西端（直达牌）",
 }
 
+# 牌簿归档窗口：已到达的牌只展示最近确认的 100 张（在途牌不受此限）。
+ARRIVED_WINDOW = 100
+
 
 # ---------------------------------------------------------------------------
 # 异常
@@ -254,6 +257,7 @@ def token_dict(row: sqlite3.Row) -> dict[str, Any]:
         "status_label": "在途" if row["status"] == "active" else "已到达（回执已归档）",
         "issued_at": row["issued_at"],
         "arrived_at": row["arrived_at"],
+        "arrived_seq": row["arrived_seq"] if "arrived_seq" in row.keys() else None,
     }
 
 
@@ -298,8 +302,16 @@ class RailwayService:
             conn.close()
 
     def board(self) -> dict[str, Any]:
+        """调度台读模型：牌簿、车位、轨道占用来自**同一条读事务快照**。
+
+        SQLite 默认的 deferred 读事务在第一次读时取得快照；WAL 模式下整段读取
+        看到同一版本的数据，因此刚确认到达的牌不会出现“牌簿已归档、车位仍是起点”
+        或“同一张牌既在途又在归档”的撕裂画面。
+        """
         conn = connect(self.db_path)
         try:
+            # 显式读事务：固定快照，期间其他连接的到达确认/发牌不会插入读取间隙
+            conn.execute("BEGIN")
             occ = occupancy_map(conn)
             tracks = []
             for code in TRACK_ORDER:
@@ -322,8 +334,20 @@ class RailwayService:
                     "position_name": CATALOG[r["position"]]["name"],
                 })
 
+            # 在途牌全部显示；已到达的归档只显示最近确认的 100 张，
+            # 最新确认在前，同一秒也按确认次序（arrived_seq，旧数据按 id 回填）排序。
+            # 排序键用 COALESCE 兼容极旧库中尚未回填的行。
             tokens = [token_dict(r) for r in conn.execute(
-                TOKEN_SELECT + " ORDER BY tk.id DESC LIMIT 100")]
+                TOKEN_SELECT + """
+                WHERE tk.status='active'
+                   OR tk.id IN (
+                       SELECT a.id FROM tokens a
+                       WHERE a.status='arrived'
+                       ORDER BY COALESCE(a.arrived_seq, a.id) DESC, a.id DESC
+                       LIMIT 100)
+                ORDER BY CASE tk.status WHEN 'active' THEN 0 ELSE 1 END,
+                         COALESCE(tk.arrived_seq, tk.id) DESC, tk.id DESC
+                """)]
 
             events = []
             for r in conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT 30"):
@@ -337,15 +361,25 @@ class RailwayService:
             for t in trains:
                 choices[t["code"]] = self._choices_for(conn, t["position"], occ)
 
+            conn.commit()
             return {
                 "ok": True,
                 "now": now_str(),
                 "tracks": tracks,
                 "trains": trains,
                 "tokens": tokens,
+                "token_counts": {
+                    "listed": len(tokens),
+                    "active": sum(1 for t in tokens if t["status"] == "active"),
+                    "arrived_listed": sum(1 for t in tokens if t["status"] == "arrived"),
+                    "arrived_limit": ARRIVED_WINDOW,
+                },
                 "events": events,
                 "choices": choices,
             }
+        except Exception:
+            conn.rollback()
+            raise
         finally:
             conn.close()
 
@@ -542,8 +576,13 @@ class RailwayService:
                 }
 
             arrived_at = now_str()
-            conn.execute("UPDATE tokens SET status='arrived', arrived_at=? WHERE id=?",
-                         (arrived_at, row["id"]))
+            # 同一秒内多张牌也按“确认先后”排序：事务内取单调递增序号
+            arrived_seq = conn.execute(
+                "SELECT COALESCE(MAX(arrived_seq), 0) + 1 AS n FROM tokens"
+            ).fetchone()["n"]
+            conn.execute(
+                "UPDATE tokens SET status='arrived', arrived_at=?, arrived_seq=? WHERE id=?",
+                (arrived_at, arrived_seq, row["id"]))
             # 停靠位成为下一程的起点（列车车位落到终点股道）
             conn.execute("UPDATE trains SET position=? WHERE code=?",
                          (row["destination_code"], row["train_code"]))

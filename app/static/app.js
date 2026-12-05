@@ -261,12 +261,8 @@ function plateCardHtml(t) {
     </div>`;
 }
 
-function renderTokens() {
-  const list = $("tokenList");
-  if (!state.tokens.length) {
-    list.innerHTML = `<div class="empty-hint">暂无通行牌。在左上选择列车与终点，领取第一张牌。</div>`;
-  } else {
-    list.innerHTML = state.tokens.map((t) => `
+function tokenItemHtml(t) {
+  return `
       <div class="token-item ${t.status} ${highlightToken === t.token_no ? "highlight" : ""}" data-token-no="${esc(t.token_no)}">
         <div class="token-top">
           <span class="token-no">${esc(t.token_no)}</span>
@@ -285,10 +281,42 @@ function renderTokens() {
             : `<span class="receipt-tag">旧回执 ${esc(t.receipt_no)}</span>`}
           <a class="btn-link" href="/plate/${encodeURIComponent(t.token_no)}" target="_blank" rel="noopener">牌面 / 打印 ↗</a>
         </div>
-      </div>`).join("");
+      </div>`;
+}
+
+function renderTokens() {
+  const list = $("tokenList");
+  const active = state.tokens.filter((t) => t.status === "active");
+  const archived = state.tokens.filter((t) => t.status === "arrived");
+  const counts = state.token_counts || {};
+
+  let html = "";
+  if (!state.tokens.length) {
+    html = `<div class="empty-hint">暂无通行牌。在左上选择列车与终点，领取第一张牌。</div>`;
+  } else {
+    if (active.length) {
+      html += `<div class="token-group">
+        <div class="token-group-head">在途牌 <span>${active.length} 张 · 凭牌确认整车到达后转入归档</span></div>
+        <div class="token-list-inner">${active.map(tokenItemHtml).join("")}</div>
+      </div>`;
+    } else {
+      html += `<div class="token-group"><div class="token-group-head">在途牌 <span>0 张</span></div>
+        <div class="empty-hint small">当前没有在途牌。</div></div>`;
+    }
+    html += `<div class="token-group">
+      <div class="token-group-head">已到达归档 <span>只显示最近确认的 ${esc(counts.arrived_limit ?? 100)} 张，
+        最新确认在前（同一秒也按确认先后）· 当前列出 ${esc(archived.length)} 张</span></div>
+      ${archived.length
+        ? `<div class="token-list-inner">${archived.map(tokenItemHtml).join("")}</div>`
+        : `<div class="empty-hint small">暂无已到达的牌。</div>`}
+    </div>`;
   }
-  const activeN = state.tokens.filter((t) => t.status === "active").length;
-  $("tokenCount").textContent = `牌簿 ${state.tokens.length} 张 · 在途 ${activeN} 张`;
+  list.innerHTML = html;
+
+  const limit = counts.arrived_limit ?? 100;
+  $("tokenCount").textContent =
+    `牌簿 ${counts.listed ?? state.tokens.length} 张 · 在途 ${counts.active ?? active.length} 张` +
+    ` · 归档 ${counts.arrived_listed ?? archived.length}/${limit} 张`;
 }
 
 function renderEvents() {

@@ -52,6 +52,30 @@ def state_snapshot() -> dict:
     return {"positions": positions, "active": active, "resources": resources}
 
 
+def board_consistent(st: dict) -> list[str]:
+    """同一帧内牌簿 / 车位 / 占用必须互相对得上，返回不一致原因（空表示通过）。"""
+    problems: list[str] = []
+    occ = {t["code"]: (t["occupant"] or {}) for t in st["tracks"]}
+    trains = {t["code"]: t for t in st["trains"]}
+    seen = [t["token_no"] for t in st["tokens"]]
+    if len(seen) != len(set(seen)):
+        problems.append("同一张牌在一帧里出现多次")
+    active = [t for t in st["tokens"] if t["status"] == "active"]
+    for tok in active:
+        occ_tracks = {code for code, holder in occ.items()
+                      if holder.get("holder_type") == "token"
+                      and holder.get("token_no") == tok["token_no"]}
+        if occ_tracks != set(tok["route"]):
+            problems.append(f"{tok['token_no']} 锁定资源与占用图不符")
+        tr = trains.get(tok["train_code"])
+        if tr is not None and tr["position"] != tok["origin_code"]:
+            # 在途牌尚未到达：列车车位必须仍是起点
+            problems.append(f"{tok['train_code']} 在途但车位不是起点")
+    if st.get("token_counts", {}).get("active") != len(active):
+        problems.append("token_counts.active 与实际在途数不符")
+    return problems
+
+
 def main() -> int:
     status, health = request("GET", "/healthz")
     check(status == 200 and health.get("ok") is True, "healthz")
@@ -137,15 +161,90 @@ def main() -> int:
 
     # --- 5. 牌面页可访问 ---
     with urllib.request.urlopen(f"{BASE}/plate/{token_no}", timeout=10) as resp:
+        plate_status = resp.status
         plate_html = resp.read().decode("utf-8")
-    check(resp.status == 200 and token_no in plate_html and "停靠股" in plate_html,
+    check(plate_status == 200 and token_no in plate_html and "停靠股" in plate_html,
           "打印牌面页包含牌号与停靠信息")
+
+    # --- 6. 牌簿归档：刚确认的牌只出现一次、转入归档首位；刷新快照自洽 ---
+    request("POST", "/api/admin/reset", {})
+    _, first = issue("T01", "M1")                    # 发牌较早的老牌
+    _, second = issue("T03", "M2")                   # 发牌较晚的新牌
+    old_no = first["token"]["token_no"]
+    new_no = second["token"]["token_no"]
+    _, st = request("GET", "/api/state")
+    check(board_consistent(st) == [], "领牌后在途帧牌簿/车位/占用自洽", str(board_consistent(st)))
+    arrive(new_no)                                    # 新牌先确认
+    arrive(old_no)                                    # 老牌晚确认
+
+    _, st = request("GET", "/api/state")
+    arrived = [t["token_no"] for t in st["tokens"] if t["status"] == "arrived"]
+    check(board_consistent(st) == [], "确认到达后帧自洽", str(board_consistent(st)))
+    check(arrived == [old_no, new_no],
+          "老牌晚到：归档按确认先后（后确认的老牌排前）", str(arrived))
+    check(sum(1 for t in st["tokens"] if t["token_no"] == old_no) == 1
+          and sum(1 for t in st["tokens"] if t["token_no"] == new_no) == 1,
+          "刚确认的牌从在途转入归档且只出现一次", str([t["token_no"] for t in st["tokens"]]))
+    check(st["token_counts"]["active"] == 0 and st["token_counts"]["arrived_listed"] == 2,
+          "归档/在途计数与牌簿一致", str(st["token_counts"]))
+    check(next(t for t in st["trains"] if t["code"] == "T01")["position"] == "M1"
+          and next(t for t in st["trains"] if t["code"] == "T03")["position"] == "M2",
+          "同一帧里车位已落到停靠股", str([(t["code"], t["position"]) for t in st["trains"]]))
+
+    # --- 7. 归档窗口：候选 120 张，只显示最近确认的 100 张 ---
+    # 通过真实接口生成 120 张已到达牌：T02 在 W2/M2 之间往返（每次到达即腾轨）
+    request("POST", "/api/admin/reset", {})
+    ok_all = True
+    oldest_no = oldest_rc = None
+    generated: list[tuple[str, str]] = []
+    for _ in range(120):
+        s, tok = issue("T02", "M2")
+        if s != 201:
+            ok_all = False
+            break
+        no, rc = tok["token"]["token_no"], tok["token"]["receipt_no"]
+        generated.append((no, rc))
+        if oldest_no is None:
+            oldest_no, oldest_rc = no, rc
+        s, _ = arrive(no)
+        if s != 200:
+            ok_all = False
+            break
+        s, tok = issue("T02", "W2")
+        if s != 201:
+            ok_all = False
+            break
+        no, rc = tok["token"]["token_no"], tok["token"]["receipt_no"]
+        generated.append((no, rc))
+        s, _ = arrive(no)
+        if s != 200:
+            ok_all = False
+            break
+    check(ok_all, "120 张真实往返牌均已到达（归档候选超过窗口）")
+    _, st = request("GET", "/api/state")
+    arrived_120 = [t for t in st["tokens"] if t["status"] == "arrived"]
+    check(len(arrived_120) == 100, "归档只显示最近确认的 100 张", str(len(arrived_120)))
+    check(st["token_counts"]["arrived_limit"] == 100 and st["token_counts"]["arrived_listed"] == 100,
+          "归档窗口计数为 100", str(st["token_counts"]))
+    seqs = [t["arrived_seq"] for t in arrived_120]
+    check(seqs == sorted(seqs, reverse=True), "归档按确认先后倒序（最新确认在前）", str(seqs[:5]))
+    latest = [t for t in st["tokens"] if t["status"] == "active"]
+    check(latest == [], "往返全部到达后无在途牌")
+    # 窗口外的老牌仍可查：打印牌面 + 旧回执重交（回执照常可查）
+    listed = {t["token_no"] for t in arrived_120}
+    check(oldest_no not in listed, "最早确认的老牌确实已移出牌簿窗口", oldest_no)
+    with urllib.request.urlopen(f"{BASE}/plate/{oldest_no}", timeout=10) as resp:
+        plate_out = resp.read().decode("utf-8")
+    check(resp.status == 200 and oldest_no in plate_out, "窗口外老牌照常可通过牌面页查询")
+    s, res = request("POST", "/api/receipts/resubmit", {"key": oldest_rc})
+    check(s == 200 and res.get("unchanged") is True, "窗口外老回执照常可重交核对")
+    check(board_consistent(st) == [], "归档满窗口时牌簿/车位/占用仍自洽", str(board_consistent(st)))
 
     print()
     if failures:
         print(f"HTTP SMOKE FAILED: {len(failures)} 项失败 -> {failures}")
         return 1
-    print("HTTP SMOKE OK：并发争用、对开、单线等待、旧回执幂等全部通过。")
+    print("HTTP SMOKE OK：并发争用、对开、单线等待、旧回执幂等、归档窗口与刷新一致全部通过。")
     return 0
 
 

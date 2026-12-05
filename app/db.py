@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS tokens (
     seq INTEGER NOT NULL,
     issued_at TEXT NOT NULL,
     arrived_at TEXT,
+    -- 到达确认的单调次序：同一秒内的多张牌也按“确认先后”归档排序（001 迁移补齐）
+    arrived_seq INTEGER,
     created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
@@ -85,6 +87,33 @@ CREATE TABLE IF NOT EXISTS events (
 );
 """
 
+# 牌簿归档按“确认先后”排序需要的索引；老库先补列再由 init_db 建索引。
+ARRIVED_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS ix_tokens_arrived
+    ON tokens(status, arrived_seq)
+"""
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """向后兼容旧库：补 arrived_seq 列并按 arrived_at/id 一次性回填。"""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(tokens)")}
+    if "arrived_seq" not in columns:
+        conn.execute("ALTER TABLE tokens ADD COLUMN arrived_seq INTEGER")
+        # 旧数据没有逐次确认序号：同一秒内按牌 id 近似还原确认先后，之后新确认的
+        # 牌从 MAX(arrived_seq)+1 继续递增，仍保证“最新确认在前”。
+        conn.execute(
+            """
+            UPDATE tokens SET arrived_seq = (
+                SELECT COUNT(*) FROM tokens AS o
+                WHERE o.status = 'arrived'
+                  AND (COALESCE(o.arrived_at,'') < COALESCE(tokens.arrived_at,'')
+                       OR (COALESCE(o.arrived_at,'') = COALESCE(tokens.arrived_at,'')
+                           AND o.id <= tokens.id))
+            ) WHERE status = 'arrived'
+            """
+        )
+    conn.execute(ARRIVED_INDEX_SQL)
+
 
 def connect(db_path: str | Path) -> sqlite3.Connection:
     """打开一个启用外键与忙等的 SQLite 连接（autocommit，事务由调用方显式开启）。"""
@@ -96,12 +125,13 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
 
 
 def init_db(db_path: str | Path) -> None:
-    """建表并写入轨道目录与初始列车（幂等）。"""
+    """建表并写入轨道目录与初始列车（幂等）；旧库自动补 ``arrived_seq``。"""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = connect(path)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.executemany(
             "INSERT OR IGNORE INTO tracks(code,name,kind,end_side) VALUES (?,?,?,?)",
             TRACK_SEED,
